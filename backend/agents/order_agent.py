@@ -1662,12 +1662,46 @@ class OrderAgent(BaseAgent):
         )
         print(f"DEBUG: Customer created or found. Customer ID: {customer.id}")
 
-        # Create order
+        # Create order (persist fulfillment-specific fields)
+        pickup_dt = None
+        try:
+            if cart.fulfillment_type == 'pickup':
+                raw = (cart.pickup_info or {}).get('pickup_time')
+                if raw:
+                    t = self._parse_hour_str_to_time(str(raw))
+                    if t:
+                        pickup_dt = datetime.datetime.combine(datetime.date.today(), t)
+            elif cart.fulfillment_type == 'delivery':
+                raw = (cart.delivery_info or {}).get('delivery_time')
+                if raw:
+                    t = self._parse_hour_str_to_time(str(raw))
+                    if t:
+                        pickup_dt = datetime.datetime.combine(datetime.date.today(), t)
+        except Exception:
+            pickup_dt = None
+
+        delivery_address_text = None
+        delivery_map_link = None
+        delivery_fee_val = None
+        if cart.fulfillment_type == 'delivery':
+            try:
+                delivery_address_text = (cart.delivery_info or {}).get('address') or (cart.delivery_info or {}).get('resolved_address')
+                delivery_map_link = (cart.delivery_info or {}).get('map_link')
+                fee = (cart.delivery_info or {}).get('delivery_fee')
+                if isinstance(fee, (int, float)):
+                    delivery_fee_val = float(fee)
+            except Exception:
+                pass
+
         order = Order(
             customer_id=customer.id,
             status=OrderStatus.pending,
             pickup_or_delivery=FulfillmentType.pickup if cart.fulfillment_type == 'pickup' else FulfillmentType.delivery,
-            total_amount=cart.get_total()
+            total_amount=cart.get_total(),
+            pickup_delivery_time=pickup_dt,
+            delivery_address_text=delivery_address_text,
+            delivery_map_link=delivery_map_link,
+            delivery_fee=delivery_fee_val,
         )
         db.add(order)
         db.flush()

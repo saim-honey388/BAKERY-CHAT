@@ -79,9 +79,24 @@ def print_orders(session):
         )
         print(f"  Pickup/Delivery Time: {pickup_delivery_time_str}")
         print(f"  Confirmed At: {confirmed_at_str}")
+        # Delivery-specific fields (may be None for pickup orders)
+        try:
+            addr = getattr(o, 'delivery_address_text', None)
+            link = getattr(o, 'delivery_map_link', None)
+            fee = getattr(o, 'delivery_fee', None)
+            if addr is not None or link is not None or fee is not None:
+                print("  Delivery Details:")
+                if addr is not None:
+                    print(f"    Address: {addr}")
+                if link is not None:
+                    print(f"    Map Link: {link}")
+                if fee is not None:
+                    print(f"    Delivery Fee: ${float(fee):.2f}")
+        except Exception as e:
+            print(f"  (Delivery fields read error: {e})")
 
         # Join to customer for connectivity
-        customer = session.query(Customer).get(o.customer_id)
+        customer = session.get(Customer, o.customer_id)
         if customer:
             phone = getattr(customer, 'phone_number', None)
             print(f"  Customer → #{customer.id} {customer.name or '(no name)'} | phone={phone or '(none)'}")
@@ -93,7 +108,7 @@ def print_orders(session):
         print(f"  Items: {len(items)}")
         for it in items:
             # Join to product for connectivity
-            product = session.query(Product).get(it.product_id)
+            product = session.get(Product, it.product_id)
             pname = product.name if product else "(missing product)"
             print(
                 f"    - {it.quantity} x {pname} (product_id={it.product_id}) @ ${float(it.price_at_time_of_order or 0):.2f}"
@@ -104,6 +119,7 @@ def print_orders(session):
 def main():
     session = SessionLocal()
     try:
+        print("Starting inspect_db")
         print(f"DB Inspection — {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
         print_products(session)
         print_customers(session)
