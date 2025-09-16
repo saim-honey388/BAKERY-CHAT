@@ -46,6 +46,10 @@ class Order(Base):
     total_amount = Column(Float, nullable=True)  # Added field to store total order amount
     pickup_delivery_time = Column(DateTime(timezone=True), nullable=True)  # Time for pickup/delivery
     confirmed_at = Column(DateTime(timezone=True), nullable=True)  # Time when order was confirmed
+    # Delivery-specific fields (LLM decides fee; we only store text/link)
+    delivery_address_text = Column(String, nullable=True)
+    delivery_map_link = Column(String, nullable=True)
+    delivery_fee = Column(Float, nullable=True)
 
     customer = relationship("Customer", back_populates="orders")
     items = relationship("OrderItem", back_populates="order")

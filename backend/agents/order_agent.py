@@ -8,6 +8,7 @@ from ..schemas.io_models import AgentResult
 from typing import List, Dict, Any
 from ..data.database import SessionLocal
 from ..data.models import Product, Customer, Order, OrderItem, OrderStatus, FulfillmentType
+from ..app.geo_util import GeoUtil
 from ..nlu.entity_extractor import EntityExtractor
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
@@ -89,10 +90,19 @@ class OrderAgent(BaseAgent):
                 subtotal += line_total
                 lines.append(f"- {qty} x {item['product'].name} — ${unit:.2f} ea  = ${line_total:.2f}")
             tax = subtotal * tax_rate
-            total = subtotal + tax
+            delivery_fee_val = 0.0
+            try:
+                if isinstance(self.delivery_info.get('delivery_fee'), (int, float)):
+                    delivery_fee_val = float(self.delivery_info['delivery_fee'])
+            except Exception:
+                delivery_fee_val = 0.0
+            total = subtotal + tax + delivery_fee_val
             lines.append("")
             lines.append(f"Subtotal: ${subtotal:.2f}")
             lines.append(f"Tax (8.25%): ${tax:.2f}")
+            # Always show delivery fee when present for delivery orders (including free $0.00)
+            if (self.fulfillment_type == 'delivery') and (self.delivery_info.get('delivery_fee') is not None):
+                lines.append(f"Delivery Fee: ${delivery_fee_val:.2f}")
             lines.append(f"Total: ${total:.2f}")
             lines.append("")
             if self.fulfillment_type == 'pickup':
@@ -103,8 +113,11 @@ class OrderAgent(BaseAgent):
                 lines.append("Fulfillment: Delivery")
                 if self.delivery_info.get('address'):
                     lines.append(f"Address: {self.delivery_info['address']}")
+                # if self.delivery_info.get('resolved_address') and self.delivery_info['resolved_address'] != self.delivery_info.get('address'):
+                #     lines.append(f"Resolved: {self.delivery_info['resolved_address']}")
                 if self.delivery_info.get('delivery_time'):
                     lines.append(f"Delivery Time: {self.delivery_info['delivery_time']}")
+                # Fee line is already included above in totals section when present
             if self.customer_info.get('name'):
                 lines.append(f"Customer: {self.customer_info['name']}")
             if self.customer_info.get('phone_number'):
@@ -267,6 +280,10 @@ class OrderAgent(BaseAgent):
         self.carts: Dict[str, OrderAgent.ShoppingCart] = {}  # session_id -> ShoppingCart
         self.last_receipt_by_session: Dict[str, str] = {}  # Store last receipt per session
         self.entity_extractor = EntityExtractor()
+        try:
+            self._geo_util = GeoUtil()
+        except Exception:
+            self._geo_util = None  # lazy init
 
     @staticmethod
     def _is_branch_name(value: str) -> bool:
@@ -399,6 +416,12 @@ class OrderAgent(BaseAgent):
             # Use Primary API for this decision
             dual_api = DualAPISystem()
             response = dual_api.generate_response_with_primary_api(prompt)
+            try:
+                print(f"[LLM RAW] length={len(response) if response else 0}")
+                preview = (response or "").strip()[:600]
+                print(f"[LLM RAW] preview=\n{preview}")
+            except Exception:
+                pass
             
             # Parse response
             response_lower = response.lower().strip()
@@ -479,7 +502,7 @@ class OrderAgent(BaseAgent):
         # Last 10 messages (user/assistant) with clear role distinction and sequence
         last_10_messages = []
         try:
-            for i, m in enumerate((session or [])[-10:], 1):
+            for i, m in enumerate((session or [])[-14:], 1):
                 if isinstance(m, dict) and m.get("role") in ("user", "assistant"):
                     role = m.get("role")
                     message = m.get("message", "")
@@ -516,6 +539,13 @@ class OrderAgent(BaseAgent):
             "fulfillment_type": cart.fulfillment_type,
             "payment_method": cart.payment_method,
             "branch": cart.branch_name,
+            "delivery_info": {
+                "address": (cart.delivery_info or {}).get('address'),
+                "resolved_address": (cart.delivery_info or {}).get('resolved_address'),
+                "distance_km": (cart.delivery_info or {}).get('distance_km'),
+                "delivery_time": (cart.delivery_info or {}).get('delivery_time'),
+                "delivery_fee": (cart.delivery_info or {}).get('delivery_fee'),
+            },
             "awaiting": {
                 "fulfillment": bool(cart.awaiting_fulfillment),
                 "details": bool(cart.awaiting_details),
@@ -559,6 +589,15 @@ class OrderAgent(BaseAgent):
         except Exception:
             locations = []
 
+        # Policy (faq.json) so LLM can use distance_km + rules to decide delivery_fee
+        try:
+            import os as _os, json as _json
+            _faq_path = _os.path.abspath(_os.path.join(_os.path.dirname(__file__), '..', 'data', 'raw', 'faq.json'))
+            with open(_faq_path, 'r') as _f:
+                policy = _json.load(_f)
+        except Exception:
+            policy = []
+
         unified = {
             "summary": memory_context.get("summary") if isinstance(memory_context, dict) else None,
             "last_10_messages": last_10_messages,
@@ -568,6 +607,7 @@ class OrderAgent(BaseAgent):
             "rules": rules,
             "db_catalog": catalog,
             "locations": locations,
+            "policy": policy,
             "weights": {
                 "cart_state": 1.0,
                 "last_10_messages": 0.8,
@@ -586,6 +626,17 @@ class OrderAgent(BaseAgent):
                 role = msg.get('role', '?')
                 message = msg.get('message', '')[:50]
                 print(f"  {seq}. {role}: {message}...")
+            # Extra: explicitly log delivery distance and policy presence
+            _c = unified.get('cart') or {}
+            _d = (_c.get('delivery_info') or {})
+            _dist = _d.get('distance_km')
+            _branch = _c.get('branch')
+            _fulfill = _c.get('fulfillment_type')
+            _locs = unified.get('locations') or []
+            _policy = unified.get('policy')
+            _policy_desc = list(_policy.keys()) if isinstance(_policy, dict) else (f"len={len(_policy)}" if hasattr(_policy, '__len__') else type(_policy).__name__)
+            print(f"[LLM CTX] Cart delivery: fulfillment={_fulfill}, branch={_branch}, distance_km={_dist}")
+            print(f"[LLM CTX] locations_count={len(_locs)}, policy={_policy_desc}")
         except Exception:
             pass
 
@@ -613,8 +664,18 @@ class OrderAgent(BaseAgent):
         lines.append("")
         lines.append(f"Subtotal: ${subtotal:.2f}")
         tax = subtotal * 0.0825  # 8.25% tax
-        total = subtotal + tax
+        delivery_fee_val = 0.0
+        try:
+            fee = (cart.delivery_info or {}).get('delivery_fee')
+            if isinstance(fee, (int, float)):
+                delivery_fee_val = float(fee)
+        except Exception:
+            delivery_fee_val = 0.0
+        total = subtotal + tax + delivery_fee_val
         lines.append(f"Tax (8.25%): ${tax:.2f}")
+        # Always show delivery fee when present for delivery orders (including free $0.00)
+        if (cart.fulfillment_type == 'delivery') and ((cart.delivery_info or {}).get('delivery_fee') is not None):
+            lines.append(f"Delivery Fee: ${delivery_fee_val:.2f}")
         lines.append(f"TOTAL: ${total:.2f}")
         lines.append("")
         
@@ -945,6 +1006,78 @@ class OrderAgent(BaseAgent):
         except Exception as e:
             print(f"DEBUG: Error removing item from cart: {e}")
     
+    def _request_delivery_fee(self, cart: "OrderAgent.ShoppingCart", memory_context: Dict[str, Any], db: Session, session: List[Dict[str, str]] = None) -> float | None:
+        """Focused LLM call to compute delivery_fee from policy + distance_km. Returns fee or None."""
+        try:
+            from ..app.dual_api_system import DualAPISystem
+            if cart.fulfillment_type != 'delivery':
+                return None
+            distance_km = (cart.delivery_info or {}).get('distance_km')
+            if distance_km is None:
+                return None
+            # Load policy
+            try:
+                import os as _os, json as _json
+                _faq_path = _os.path.abspath(_os.path.join(_os.path.dirname(__file__), '..', 'data', 'raw', 'faq.json'))
+                with open(_faq_path, 'r') as _f:
+                    policy = _json.load(_f)
+            except Exception:
+                policy = []
+            prompt = (
+                "Return ONLY JSON. Decide delivery_fee from policy + numeric distance_km.\n"
+                f"distance_km: {distance_km}\n"
+                f"policy: {policy}\n\n"
+                "Respond exactly as: {\n"
+                "  \"cart_updates\": [{\"type\":\"update_customer_info\",\"info\":{\"delivery_info\":{\"delivery_fee\": <number>}}}]\n"
+                "}"
+            )
+            dual_api = DualAPISystem()
+            resp = dual_api.generate_response_with_primary_api(prompt)
+            import re, json as _json2
+            text = (resp or "").strip()
+            parsed = None
+            m = re.search(r"```json\s*([\s\S]*?)\s*```", text, re.IGNORECASE)
+            if m:
+                try:
+                    parsed = _json2.loads(m.group(1).strip())
+                except Exception:
+                    parsed = None
+            if parsed is None:
+                try:
+                    parsed = _json2.loads(text)
+                except Exception:
+                    m2 = re.search(r"\{[\s\S]*\}", text)
+                    if m2:
+                        try:
+                            parsed = _json2.loads(m2.group(0))
+                        except Exception:
+                            parsed = None
+            if not isinstance(parsed, dict):
+                print("[FEE] No JSON in fee response")
+                return None
+            fee_val = None
+            for upd in (parsed.get('cart_updates') or []):
+                if upd.get('type') == 'update_customer_info':
+                    info = upd.get('info') or {}
+                    di = info.get('delivery_info') or {}
+                    if 'delivery_fee' in di:
+                        fee_val = di.get('delivery_fee')
+                        break
+            if fee_val is None:
+                print("[FEE] delivery_fee not returned by LLM")
+                return None
+            try:
+                fee_num = float(fee_val)
+                cart.delivery_info['delivery_fee'] = fee_num
+                print(f"[FEE] Applied delivery_fee={fee_num}")
+                return fee_num
+            except Exception as _e:
+                print(f"[FEE] Invalid fee value: {fee_val} ({_e})")
+                return None
+        except Exception as e:
+            print(f"[FEE] Error requesting fee: {e}")
+            return None
+    
     def _analyze_order_flow_with_llm(self, query: str, cart: ShoppingCart, memory_context: Dict[str, Any], db: Session, session: List[Dict[str, str]] = None) -> Dict[str, Any]:
         """Use LLM to analyze the order flow and decide what action to take."""
         try:
@@ -955,14 +1088,59 @@ class OrderAgent(BaseAgent):
             product_info = {p.name.lower(): {"id": p.id, "price": p.price, "stock": p.quantity_in_stock} for p in products}
             
             unified_context = self._build_llm_context(session=session, cart=cart, memory_context=memory_context or {}, db=db)
+            # Debug: verify distance_km and key context parts that the LLM will receive
+            try:
+                _ctx_cart = (unified_context or {}).get("cart") or {}
+                _ctx_deliv = _ctx_cart.get("delivery_info") or {}
+                _ctx_dist = _ctx_deliv.get("distance_km")
+                _ctx_branch = _ctx_cart.get("branch")
+                _ctx_fulfill = _ctx_cart.get("fulfillment_type")
+                _locs_len = len(unified_context.get("locations") or [])
+                _policy = unified_context.get("policy")
+                _policy_desc = list(_policy.keys()) if isinstance(_policy, dict) else (f"len={len(_policy)}" if hasattr(_policy, '__len__') else type(_policy).__name__)
+                print(f"[LLM CTX CHECK] fulfillment={_ctx_fulfill}, branch={_ctx_branch}, distance_km={_ctx_dist}")
+                print(f"[LLM CTX CHECK] locations_count={_locs_len}, policy={_policy_desc}")
+            except Exception as _e:
+                print(f"[LLM CTX CHECK] Failed to log context summary: {_e}")
+            # Pull out explicit scalars that help the model notice important signals
+            _dist = (cart.delivery_info or {}).get('distance_km')
+            _branch = cart.branch_name
+            _fulfillment = cart.fulfillment_type
+            # Pre-render large JSON blobs to avoid deep f-string expression parsing
+            unified_context_json = json.dumps(unified_context)
+            fee_instruction_block = """
+               {
+                 "cart_updates": [
+                   {
+                     "type": "update_customer_info",
+                     "info": { "delivery_info": { "delivery_fee": <number> } }
+                   }
+                 ]
+               }
+               - Do NOT omit delivery_fee when distance_km is present.
+               - Do NOT hardcode; infer from policy + distance. If policy yields free delivery, set delivery_fee = 0.
+               Example minimal response when only fee needs to be set:
+               {
+                 "action": "collect_details",
+                 "cart_updates": [{"type":"update_customer_info","info":{"delivery_info":{"delivery_fee":0}}}],
+                 "cart_state": {"awaiting_details": true, "awaiting_confirmation": false, "awaiting_fulfillment": false},
+                 "response_type": "ask_details",
+                 "message": "Okay! Delivery is free for your distance. What time works for delivery?"
+               }
+            """
             prompt = f"""
             You are analyzing a user query to determine the appropriate next order action.
             
             User Query: "{query}"
             
-            CONTEXT (authoritative): {json.dumps(unified_context)}
+            CONTEXT (authoritative): {unified_context_json}
 
             Available Products (DB): {product_info}
+
+            DELIVERY CONTEXT (derived scalars):
+            - fulfillment_type: {_fulfillment}
+            - selected_branch: {_branch}
+            - distance_km: {_dist}
 
             Return STRICT JSON:
             {{
@@ -1010,6 +1188,9 @@ class OrderAgent(BaseAgent):
             3. If time is invalid: Ask user to choose a time within branch hours
             4. Only proceed to confirmation when all details are complete
             5. When user says "confirm" after seeing preview: Finalize the order
+            6. For delivery orders: If branch is unknown, ASK FOR THE BRANCH FIRST (not the address). After the branch is set, ask for the delivery address. After the address, ask for the delivery time.
+            7. DELIVERY FEE DECISION (MANDATORY): If fulfillment is delivery AND distance_km is available in context.cart.delivery_info.distance_km, you MUST compute a delivery_fee using context.policy (faq.json rules) + the numeric distance. You MUST return this fee via cart_updates:
+            {fee_instruction_block}
             
             - Think step-by-step privately. Then respond with ONLY valid JSON (no comments, no prose).
             - Return valid JSON only.
@@ -1020,12 +1201,52 @@ class OrderAgent(BaseAgent):
             
             # Parse response
             import re
-            json_match = re.search(r'\{.*\}', response, re.DOTALL)
-            if json_match:
-                parsed = json.loads(json_match.group())
+            text = (response or "").strip()
+            parsed = None
+            # 1) Try fenced ```json blocks
+            m_fenced = re.search(r"```json\s*([\s\S]*?)\s*```", text, re.IGNORECASE)
+            if m_fenced:
+                candidate = m_fenced.group(1).strip()
+                try:
+                    parsed = json.loads(candidate)
+                except Exception as _e:
+                    print(f"[LLM PARSE] Fenced JSON failed: {_e}")
+            # 2) Try any fenced block without explicit json
+            if parsed is None:
+                m_fenced_any = re.search(r"```\s*([\s\S]*?)\s*```", text)
+                if m_fenced_any:
+                    candidate = m_fenced_any.group(1).strip()
+                    try:
+                        parsed = json.loads(candidate)
+                    except Exception as _e:
+                        print(f"[LLM PARSE] Generic fenced JSON failed: {_e}")
+            # 3) Fallback: first balanced-looking braces span
+            if parsed is None:
+                m_brace = re.search(r"\{[\s\S]*\}", text)
+                if m_brace:
+                    candidate = m_brace.group(0)
+                    try:
+                        parsed = json.loads(candidate)
+                    except Exception as _e:
+                        print(f"[LLM PARSE] Brace JSON failed: {_e}")
+            if parsed is not None:
+                # Debug: Check whether LLM returned a delivery_fee in cart_updates
+                try:
+                    fee_present = None
+                    for _upd in (parsed.get('cart_updates') or []):
+                        if _upd.get('type') == 'update_customer_info':
+                            _info = _upd.get('info') or {}
+                            _di = _info.get('delivery_info') or {}
+                            if 'delivery_fee' in _di or 'delivery_fee' in _info:
+                                fee_present = _di.get('delivery_fee', _info.get('delivery_fee'))
+                                break
+                    print(f"[LLM RESULT CHECK] delivery_fee from LLM: {fee_present}")
+                except Exception as _e:
+                    print(f"[LLM RESULT CHECK] Error checking delivery_fee: {_e}")
                 # Do not mutate cart here to avoid double-adds; main flow will handle updates explicitly
                 return parsed
             else:
+                print("[LLM PARSE] No JSON detected in model response; returning empty dict")
                 return {}
                 
         except Exception as e:
@@ -1044,7 +1265,7 @@ class OrderAgent(BaseAgent):
                 missing = []
             expected_field = cart.expected_field or (missing[0] if missing else None)
             allowed_fields = [
-                'items','name','phone_number','pickup_time','address','delivery_time','payment_method','branch','fulfillment'
+                'items','name','phone_number','pickup_time','branch','address','delivery_time','payment_method','fulfillment'
             ]
             prompt = f"""
             You are assisting a bakery order flow.
@@ -1061,6 +1282,7 @@ class OrderAgent(BaseAgent):
             - If fulfillment is not set, ask: pickup or delivery?
             - If fulfillment is pickup and branch is known, and pickup time provided is outside branch hours, you MUST ask the user to choose a time within that branch's hours. Include the open and close times.
             - If fulfillment is pickup and branch is unknown, do NOT ask for pickup_time yet; ask for branch first.
+            - If fulfillment is delivery and branch is unknown, ask for the BRANCH FIRST (not address). After branch is set, ask for the address. After address, ask for delivery_time.
             - Do not ask for email.
             Context:
             - Cart: {cart_items_text}
@@ -1774,6 +1996,38 @@ class OrderAgent(BaseAgent):
                             cart.expected_field = 'address'
                             return self._llm_clarify_next_step(err, cart, memory_context, db)
                         cart.delivery_info['address'] = normalized
+                        print(f"[ADDRESS VALIDATION] User provided address: '{normalized}'")
+                        # When branch is selected and address set, compute pure distance (no fee logic)
+                        if cart.branch_name:
+                            try:
+                                print(f"[GEOCODING] Geocoding address for branch: {cart.branch_name}")
+                                if self._geo_util is None:
+                                    print("[GEOCODING] Lazy-initializing GeoUtil")
+                                    self._geo_util = GeoUtil()
+                                cand = self._geo_util.geocode(normalized, limit=1)
+                                if cand:
+                                    lat = float(cand[0]['lat'])
+                                    lon = float(cand[0]['lon'])
+                                    resolved = cand[0].get('display_name')
+                                    print(f"[GEOCODING] Success! Resolved to: {resolved}")
+                                    print(f"[GEOCODING] Coordinates: {lat}, {lon}")
+                                    
+                                    dist_obj = self._geo_util.distance_from_branch(cart.branch_name, lat, lon)
+                                    if dist_obj and dist_obj.get('distance_km') is not None:
+                                        cart.delivery_info['distance_km'] = dist_obj['distance_km']
+                                        print(f"[DISTANCE] Distance from {cart.branch_name}: {dist_obj['distance_km']} km")
+                                    else:
+                                        print(f"[DISTANCE] Could not calculate distance from branch")
+                                    
+                                    if resolved:
+                                        cart.delivery_info['resolved_address'] = resolved
+                                    cart.delivery_info['map_link'] = f"https://www.google.com/maps?q={lat},{lon}"
+                                else:
+                                    print(f"[GEOCODING] Failed to geocode address: '{normalized}'")
+                            except Exception as e:
+                                print(f"[GEOCODING] Error during geocoding: {e}")
+                        else:
+                            print(f"[ADDRESS VALIDATION] Address set but no branch selected yet - distance calculation deferred")
                     if nlu.get("delivery_time"):
                         cart.delivery_info['delivery_time'] = nlu.get("delivery_time")
                     # Branch
@@ -1827,6 +2081,28 @@ class OrderAgent(BaseAgent):
                             k = str(info.get("field") or "").strip()
                             v = info.get("value")
                             info = {k: v}
+                        # New: handle nested delivery_info dict from LLM
+                        if isinstance(info.get("delivery_info"), dict):
+                            di = info.get("delivery_info") or {}
+                            # address inside nested delivery_info
+                            if di.get("address"):
+                                addr = str(di.get("address")).strip()
+                                normalized, err = self._validate_and_normalize_address(addr)
+                                if err:
+                                    cart.expected_field = 'address'
+                                    return self._llm_clarify_next_step(err, cart, memory_context, db)
+                                cart.delivery_info['address'] = normalized
+                            # delivery_time inside nested delivery_info
+                            if di.get("delivery_time"):
+                                cart.delivery_info['delivery_time'] = di.get("delivery_time")
+                            # delivery_fee inside nested delivery_info
+                            if di.get("delivery_fee") is not None:
+                                try:
+                                    cart.delivery_info['delivery_fee'] = float(di.get("delivery_fee"))
+                                except Exception:
+                                    pass
+                            # drop nested after merge to avoid double handling
+                            info = {k: v for k, v in info.items() if k != 'delivery_info'} | info.get('delivery_info', {})
                         # Map fields to correct structures
                         if 'name' in info:
                             # Guard against generic/command/location terms being treated as a name
@@ -1860,8 +2136,23 @@ class OrderAgent(BaseAgent):
                                 cart.expected_field = 'address'
                                 return self._llm_clarify_next_step(err, cart, memory_context, db)
                             cart.delivery_info['address'] = normalized
+                        # capture delivery_fee (flat)
+                        if 'delivery_fee' in info and info['delivery_fee'] is not None:
+                            try:
+                                cart.delivery_info['delivery_fee'] = float(info['delivery_fee'])
+                            except Exception:
+                                pass
+                        # Normalize time variants coming from LLM
                         if 'delivery_time' in info:
                             cart.delivery_info['delivery_time'] = info['delivery_time']
+                        elif 'delivery time' in info:
+                            cart.delivery_info['delivery_time'] = info['delivery time']
+                        elif 'time' in info:
+                            # Route generic 'time' based on current fulfillment type
+                            if cart.fulfillment_type == 'delivery':
+                                cart.delivery_info['delivery_time'] = info['time']
+                            elif cart.fulfillment_type == 'pickup':
+                                cart.pickup_info['pickup_time'] = str(info['time'])
                         if 'pickup_time' in info:
                             # Normalize/validate pickup time; accept 12h or 24h, store user-friendly 12h
                             raw = str(info['pickup_time']).strip()
@@ -1892,6 +2183,12 @@ class OrderAgent(BaseAgent):
                     elif update["type"] == "set_fulfillment":
                         # Support LLM using set_fulfillment to set time/branch; normalize
                         info = update.get("info") or {}
+                        # Normalize generic 'time' field if present
+                        if 'time' in info and 'pickup_time' not in info and 'delivery_time' not in info:
+                            if cart.fulfillment_type == 'delivery':
+                                info['delivery_time'] = info['time']
+                            elif cart.fulfillment_type == 'pickup':
+                                info['pickup_time'] = info['time']
                         if 'pickup_time' in info:
                             raw = str(info['pickup_time']).strip()
                             parsed = self._parse_hour_str_to_time(raw)
@@ -1922,9 +2219,13 @@ class OrderAgent(BaseAgent):
                                 return self._llm_clarify_next_step("Please choose a valid branch (Downtown, Westside, Mall)", cart, memory_context, db)
                         ft = (update.get("fulfillment_type") or '').lower()
                         if ft in ('pickup','delivery'):
-                            print(f"[CART UPDATE] Setting fulfillment type: {ft}")
-                            cart.fulfillment_type = ft
-                            cart.awaiting_fulfillment = False
+                            # Guard: do not downgrade from delivery→pickup after address already provided
+                            if cart.fulfillment_type == 'delivery' and ft == 'pickup' and ((cart.delivery_info or {}).get('address') or (cart.delivery_info or {}).get('distance_km') is not None):
+                                print("[CART UPDATE GUARD] Ignoring unintended switch from delivery to pickup after address exists")
+                            else:
+                                print(f"[CART UPDATE] Setting fulfillment type: {ft}")
+                                cart.fulfillment_type = ft
+                                cart.awaiting_fulfillment = False
                         elif info:
                             # If only details provided (time/branch), do not force invalid fulfillment
                             print("[CART UPDATE] Fulfillment details updated without changing fulfillment type")
@@ -1932,6 +2233,35 @@ class OrderAgent(BaseAgent):
                             print(f"[CART UPDATE] Ignoring invalid fulfillment type from LLM: {ft}")
             else:
                 print("[CART UPDATES] No cart updates from LLM")
+
+            # Post-update invariant: if delivery branch and address are both present, ensure distance is computed
+            try:
+                if cart.fulfillment_type == 'delivery':
+                    branch_ok = bool(cart.branch_name)
+                    addr_text = (cart.delivery_info or {}).get('address')
+                    dist_present = (cart.delivery_info or {}).get('distance_km') is not None
+                    if branch_ok and addr_text and not dist_present:
+                        print(f"[GEOCODING] Computing distance (post-updates) for branch '{cart.branch_name}' and address '{addr_text}'")
+                        if not hasattr(self, "_geo_util") or self._geo_util is None:
+                            print("[GEOCODING] Lazy-initializing GeoUtil for post-update computation")
+                            self._geo_util = GeoUtil()
+                        cand = self._geo_util.geocode(str(addr_text).strip(), limit=1)
+                        if cand:
+                            lat = float(cand[0]['lat'])
+                            lon = float(cand[0]['lon'])
+                            resolved = cand[0].get('display_name')
+                            if resolved:
+                                cart.delivery_info['resolved_address'] = resolved
+                                print(f"[GEOCODING] Resolved address: {resolved}")
+                            dist_obj = self._geo_util.distance_from_branch(cart.branch_name, lat, lon)
+                            if dist_obj and dist_obj.get('distance_km') is not None:
+                                cart.delivery_info['distance_km'] = dist_obj['distance_km']
+                                print(f"[DISTANCE] Distance from {cart.branch_name}: {dist_obj['distance_km']} km")
+                            cart.delivery_info['map_link'] = f"https://www.google.com/maps?q={lat},{lon}"
+                        else:
+                            print(f"[GEOCODING] Failed to geocode address during post-update invariant: '{addr_text}'")
+            except Exception as e:
+                print(f"[GEOCODING] Post-update invariant error: {e}")
             
             # Set cart state based on LLM decision
             print("\n[CART STATE] Updating cart state based on LLM decision...")
@@ -1960,7 +2290,18 @@ class OrderAgent(BaseAgent):
                             memory_context,
                             db,
                         )
+                    # Details complete → if distance exists but fee missing, attempt a focused fee request once
+                    try:
+                        if cart.fulfillment_type == 'delivery':
+                            if (cart.delivery_info or {}).get('distance_km') is not None and (cart.delivery_info or {}).get('delivery_fee') is None:
+                                self._request_delivery_fee(cart, memory_context, db, session)
+                    except Exception as _e:
+                        print(f"[FEE] Skipped fee request before preview: {_e}")
                     # Details complete → preview first
+                    try:
+                        print(f"[DEBUG RECEIPT] delivery_info before preview: {(cart.delivery_info or {})}")
+                    except Exception:
+                        pass
                     preview_receipt = self._build_preview_receipt(cart)
                     cart.last_prompt = "preview_receipt"
                     cart.awaiting_confirmation = True
@@ -1992,6 +2333,14 @@ class OrderAgent(BaseAgent):
                 # UNLESS the LLM specifically returned modify_cart (which should ask what to modify)
                 if not self._get_missing_details(cart) and (order_action.get("response_type") or "").lower() != "modify_cart":
                     print("[CONFIRMATION] Details complete and awaiting confirmation - showing preview receipt")
+                    # Ensure delivery_fee is set if distance_km is present before building preview
+                    try:
+                        if cart.fulfillment_type == 'delivery':
+                            if (cart.delivery_info or {}).get('distance_km') is not None and (cart.delivery_info or {}).get('delivery_fee') is None:
+                                self._request_delivery_fee(cart, memory_context, db, session)
+                        print(f"[DEBUG RECEIPT] delivery_info before preview: {(cart.delivery_info or {})}")
+                    except Exception as _e:
+                        print(f"[FEE] Skipped fee request before preview (phase2): {_e}")
                     preview_receipt = self._build_preview_receipt(cart)
                     cart.last_prompt = "preview_receipt"
                     cart.awaiting_confirmation = True
@@ -2410,11 +2759,15 @@ class OrderAgent(BaseAgent):
                     print("[MISSING DETAILS CHECK] Missing pickup time (post-branch)")
                     missing_details.append('pickup_time')
         elif cart.fulfillment_type == 'delivery':
-            if not cart.delivery_info.get('address'):
-                print("[MISSING DETAILS CHECK] Missing delivery address")
+            # For delivery: ask for branch first, then address, then delivery_time
+            if not cart.branch_name:
+                print("[MISSING DETAILS CHECK] Missing branch selection for delivery")
+                missing_details.append('branch')
+            elif not cart.delivery_info.get('address'):
+                print("[MISSING DETAILS CHECK] Missing delivery address (post-branch)")
                 missing_details.append('address')
-            if not cart.delivery_info.get('delivery_time'):
-                print("[MISSING DETAILS CHECK] Missing delivery time")
+            elif not cart.delivery_info.get('delivery_time'):
+                print("[MISSING DETAILS CHECK] Missing delivery time (post-address)")
                 missing_details.append('delivery_time')
                 
         # PRIORITY 3: Payment method
@@ -2430,8 +2783,8 @@ class OrderAgent(BaseAgent):
             else:
                 print("[MISSING DETAILS CHECK] Branch selected, can validate pickup time")
         elif cart.fulfillment_type == 'delivery':
-            # For delivery, branch is not required
-            print("[MISSING DETAILS CHECK] Delivery order - no branch selection needed")
+            # Branch is now required for delivery (already checked above)
+            print("[MISSING DETAILS CHECK] Delivery order - branch selection required")
         
         print(f"[MISSING DETAILS CHECK] Final missing details: {missing_details}")
         return missing_details

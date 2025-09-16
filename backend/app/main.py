@@ -22,6 +22,7 @@ from .prompt_builder import PromptBuilder
 from .generate import GenerationClient
 from .postprocess import Postprocessor
 from .controller import Controller, AGENT_MAP
+from .geo_util import GeoUtil
 
 # Initialize FastAPI app
 app = FastAPI(
@@ -49,6 +50,7 @@ prompt_builder = PromptBuilder()
 gen_client = GenerationClient()
 postprocessor = Postprocessor()
 controller = Controller()
+geo_util = GeoUtil(contact_email=os.getenv("CONTACT_EMAIL", "support@example.com"))
 
 class QueryRequest(BaseModel):
     """Request model for chat queries."""
@@ -71,10 +73,64 @@ class SessionCreateResponse(BaseModel):
     created: bool
     cart_state: Dict[str, Any]
 
+class GeoSearchRequest(BaseModel):
+    raw_address: str
+    branch_city_hint: str | None = None
+
+class GeoSearchResponse(BaseModel):
+    candidates: List[Dict[str, Any]]
+
+class GeoReverseRequest(BaseModel):
+    lat: float
+    lon: float
+
+class GeoReverseResponse(BaseModel):
+    address: Dict[str, Any]
+
+class GeoDistanceRequest(BaseModel):
+    branch_name: str
+    dest_lat: float
+    dest_lon: float
+
+class GeoDistanceResponse(BaseModel):
+    branch_coords: Dict[str, Any] | None
+    distance_km: float | None
+
 @app.get("/")
 async def root():
     """Root endpoint."""
     return FileResponse(os.path.join(static_files_path, "chat.html"))
+
+@app.post("/geo/search", response_model=GeoSearchResponse)
+async def geo_search(req: GeoSearchRequest):
+    try:
+        q = req.raw_address or ""
+        if req.branch_city_hint and req.branch_city_hint.lower() not in q.lower():
+            q = f"{q}, {req.branch_city_hint}"
+        if "pakistan" not in q.lower():
+            q = f"{q}, Pakistan"
+        results = geo_util.geocode(q)
+        return GeoSearchResponse(candidates=results)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"geo_search failed: {e}")
+
+@app.post("/geo/reverse", response_model=GeoReverseResponse)
+async def geo_reverse(req: GeoReverseRequest):
+    try:
+        addr = geo_util.reverse(req.lat, req.lon)
+        return GeoReverseResponse(address=addr)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"geo_reverse failed: {e}")
+
+@app.post("/geo/distance", response_model=GeoDistanceResponse)
+async def geo_distance(req: GeoDistanceRequest):
+    try:
+        res = geo_util.distance_from_branch(req.branch_name, float(req.dest_lat), float(req.dest_lon))
+        if not res:
+            return GeoDistanceResponse(branch_coords=None, distance_km=None)
+        return GeoDistanceResponse(branch_coords=res.get('branch_coords'), distance_km=res.get('distance_km'))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"geo_distance failed: {e}")
 
 @app.post("/session", response_model=SessionCreateResponse)
 async def create_session(request: SessionCreateRequest):
