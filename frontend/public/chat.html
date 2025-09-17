@@ -126,8 +126,8 @@
     </div>
 
     <script>
-        // API base URL
-        const API_BASE_URL = 'http://localhost:8000';
+        // API base URL - use current origin to avoid CORS/mismatch issues
+        const API_BASE_URL = window.location.origin;
         
         // Session ID
         let sessionId = null;
@@ -262,12 +262,39 @@
 
         // Use current location handler
         async function handleUseLocation() {
+            const onFinally = () => {
+                useLocationBtn.disabled = false;
+                useLocationBtn.textContent = 'Use current location';
+            };
             if (!navigator.geolocation) {
                 alert('Geolocation is not supported by your browser.');
                 return;
             }
+
+            // Warn if not in a secure context (required by browsers; localhost/127.0.0.1 are allowed)
+            const host = (location && location.hostname) || '';
+            const secureAllowedHost = host === 'localhost' || host === '127.0.0.1';
+            if (!window.isSecureContext && !secureAllowedHost) {
+                console.warn('Geolocation may be blocked because this page is not served over HTTPS or localhost.');
+                alert('Geolocation is blocked on this origin. Please open the app via http://localhost:8000 (or https://) and try again.');
+                return;
+            }
+
             useLocationBtn.disabled = true;
             useLocationBtn.textContent = 'Locating...';
+
+            // Optional: check permission first to give clearer messages
+            try {
+                if (navigator.permissions && navigator.permissions.query) {
+                    const p = await navigator.permissions.query({ name: 'geolocation' });
+                    if (p.state === 'denied') {
+                        alert('Location permission is denied. Please allow location access in your browser settings and try again.');
+                        onFinally();
+                        return;
+                    }
+                }
+            } catch (_) {}
+
             navigator.geolocation.getCurrentPosition(async (pos) => {
                 try {
                     const lat = pos.coords.latitude;
@@ -279,21 +306,31 @@
                         body: JSON.stringify({ lat, lon })
                     });
                     const data = await resp.json();
-                    const display = (data && data.address && data.address.display_name) ? data.address.display_name : (data && data.address && data.address.display_name) || (data && data.display_name) || 'My current location';
+                    const display = (data && data.address && data.address.display_name)
+                        ? data.address.display_name
+                        : (data && data.display_name) || `Lat ${lat}, Lon ${lon}`;
                     // Prefill message input with the resolved address and focus
-                    messageInput.value = display || `Lat ${lat}, Lon ${lon}`;
+                    messageInput.value = display;
                     messageInput.focus();
                 } catch (e) {
                     console.error('Reverse geocoding failed:', e);
                     alert('Could not resolve your location to an address. You can still type it manually.');
                 } finally {
-                    useLocationBtn.textContent = 'Use current location';
+                    onFinally();
                 }
             }, (err) => {
                 console.error('Geolocation error:', err);
-                alert('Unable to retrieve your location. Please type your address.');
-                useLocationBtn.textContent = 'Use current location';
-            }, { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 });
+                if (err && err.code === 1) {
+                    alert('Location permission denied. Please allow location access and try again. If you opened the app via 0.0.0.0, use http://localhost:8000 instead.');
+                } else if (err && err.code === 2) {
+                    alert('Location unavailable. Please check your device settings or try again. If you opened the app via 0.0.0.0, use http://localhost:8000 instead.');
+                } else if (err && err.code === 3) {
+                    alert('Location request timed out. Please try again. If you opened the app via 0.0.0.0, use http://localhost:8000 instead.');
+                } else {
+                    alert('Unable to retrieve your location. Please type your address. If you opened the app via 0.0.0.0, use http://localhost:8000 instead.');
+                }
+                onFinally();
+            }, { enableHighAccuracy: true, timeout: 20000, maximumAge: 0 });
         }
         
         // Event listeners
@@ -308,6 +345,17 @@
         
         // Initialize
         console.log('Initializing chat interface...');
+        // Warn if accessed via 0.0.0.0 which is not a secure/loopback origin for geolocation
+        try {
+            const host = (location && location.hostname) || '';
+            if (host === '0.0.0.0') {
+                console.warn('This page is opened via 0.0.0.0 which may block geolocation.');
+                const ok = confirm('Geolocation may be blocked when opened as http://0.0.0.0:8000. Click OK to reopen as http://localhost:8000');
+                if (ok) {
+                    location.href = `http://localhost:${location.port || 8000}`;
+                }
+            }
+        } catch(_) {}
         
         // Initially disable inputs
         messageInput.disabled = true;
@@ -318,6 +366,11 @@
             messageInput.disabled = false;
             sendButton.disabled = false;
             messageInput.focus();
+            // Enable current location button if secure/localhost
+            const host = (location && location.hostname) || '';
+            if (navigator.geolocation && (window.isSecureContext || host === 'localhost' || host === '127.0.0.1')) {
+                useLocationBtn.disabled = false;
+            }
         }).catch((error) => {
             console.error('Failed to create session:', error);
             // Enable inputs anyway so user can try

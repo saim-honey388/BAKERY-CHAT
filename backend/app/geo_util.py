@@ -32,11 +32,14 @@ class GeoUtil:
         self._last_ts = 0.0
         self._branch_cache: Dict[str, Tuple[float, float]] = {}
         self._locations_mtime: Optional[float] = None
+        # Preferred response language for Nominatim (default English)
+        self.accept_language = os.getenv('GEO_LANG', 'en')
 
     def _headers(self) -> Dict[str, str]:
         return {
             'User-Agent': f"BakeryChat/1.0 ({self.contact_email})",
-            'Accept': 'application/json'
+            'Accept': 'application/json',
+            'Accept-Language': self.accept_language,
         }
 
     def _throttle(self):
@@ -56,7 +59,8 @@ class GeoUtil:
             'q': query,
             'format': 'json',
             'addressdetails': 1,
-            'limit': max(1, min(limit, 10))
+            'limit': max(1, min(limit, 10)),
+            'accept-language': self.accept_language,
         }
         r = requests.get(url, params=params, headers=self._headers(), timeout=30)
         r.raise_for_status()
@@ -69,7 +73,8 @@ class GeoUtil:
             'lat': str(lat),
             'lon': str(lon),
             'format': 'json',
-            'addressdetails': 1
+            'addressdetails': 1,
+            'accept-language': self.accept_language,
         }
         r = requests.get(url, params=params, headers=self._headers(), timeout=30)
         r.raise_for_status()

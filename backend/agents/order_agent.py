@@ -827,6 +827,8 @@ class OrderAgent(BaseAgent):
             - NAME PROTECTION: Never set name to generic/command/location terms: ["modify","change","edit","update","confirm","confirmation","yes","ok","okay","pickup","pick up","delivery","downtown","branch","location"].
             - CART AUTHORITY: Treat the provided cart snapshot as authoritative; do not clear/reset it from memory. Propose explicit cart_updates only.
             - MODIFY BEHAVIOR: If user says "modify" without specifics, return response_type: "modify_cart" and a short clarification question; when specifics are provided, update only that field and then propose confirmation.
+            - CRITICAL: NEVER assume what the user wants to modify. Always ask for clarification when user says "modify" without specifics.You must ask what user wants to modify, tell them what they can modify.
+            - EXAMPLE: If user says "modify" after seeing receipt, return action: "modify_cart" with modifications.type: "unspecified" and ask "What would you like to modify?"
             
             ORDER FLOW REQUIREMENTS:
             1. For pickup orders: Ask for pickup time first, then branch name
@@ -1165,6 +1167,8 @@ class OrderAgent(BaseAgent):
             - NEVER invent items not in db_catalog. If unclear, ask a short, DB-anchored clarification.
             - TIME HANDLING: If the user provides a time and fulfillment is pickup, treat it as pickup_time, NOT a change_fulfillment. Do not modify fulfillment_type from time input.
             - MODIFICATION HANDLING: If user says "modify", "change", "edit", "update" without specifying what, return action: "modify_cart" with modifications.type: "unspecified"
+            - CRITICAL: NEVER assume what the user wants to modify. Always ask for clarification when user says "modify" without specifics.
+            - EXAMPLE: If user says "modify" after seeing receipt, return action: "modify_cart" with modifications.type: "unspecified" and ask "What would you like to modify?"
             - NAME PROTECTION: Never set customer name to generic words like "modify", "change", "edit", "update" - these are commands, not names
             - CUSTOMER NAME RULE: Only set customer name if user explicitly provides a real name (not commands, not generic words)
             
@@ -1181,6 +1185,8 @@ class OrderAgent(BaseAgent):
             - NAME PROTECTION: Never set name to generic/command/location terms: ["modify","change","edit","update","confirm","confirmation","yes","ok","okay","pickup","pick up","delivery","downtown","branch","location"].
             - CART AUTHORITY: Treat the provided cart snapshot as authoritative; do not clear/reset it from memory. Propose explicit cart_updates only.
             - MODIFY BEHAVIOR: If user says "modify", "change", "edit", "update" without specifying what, return action: "modify_cart" with modifications.type: "unspecified"
+            - CRITICAL: NEVER assume what the user wants to modify. Always ask for clarification when user says "modify" without specifics.
+            - EXAMPLE: If user says "modify" after seeing receipt, return action: "modify_cart" with modifications.type: "unspecified" and ask "What would you like to modify?"
             
             ORDER FLOW REQUIREMENTS:
             1. For pickup orders: Ask for pickup time first, then branch name
@@ -1950,6 +1956,8 @@ class OrderAgent(BaseAgent):
                     print("[MODIFY] User requested to modify order while awaiting confirmation")
                     cart.awaiting_details = True
                     cart.awaiting_confirmation = False
+                    # Reset any previously expected field to avoid defaulting to the last detail
+                    cart.expected_field = None
                     return self._llm_clarify_next_step("What would you like to change? You can update quantity, items, time, branch, name, phone, or payment.", cart, memory_context, db)
                 if self._is_strong_confirmation(query):
                     print("[CONFIRMATION] User confirmed while awaiting confirmation - finalizing order")
@@ -2125,7 +2133,35 @@ class OrderAgent(BaseAgent):
                                 if err:
                                     cart.expected_field = 'address'
                                     return self._llm_clarify_next_step(err, cart, memory_context, db)
+                                # Update address and clear previous geo artifacts; they will be recomputed
                                 cart.delivery_info['address'] = normalized
+                                cart.delivery_info['resolved_address'] = None
+                                cart.delivery_info['map_link'] = None
+                                cart.delivery_info['distance_km'] = None
+                                cart.delivery_info['delivery_fee'] = None
+                                cart.delivery_info['last_geocoded_input'] = None
+                                try:
+                                    if not hasattr(self, "_geo_util") or self._geo_util is None:
+                                        self._geo_util = GeoUtil()
+                                    cand = self._geo_util.geocode(normalized, limit=1)
+                                    if cand:
+                                        lat = float(cand[0]['lat'])
+                                        lon = float(cand[0]['lon'])
+                                        resolved = cand[0].get('display_name')
+                                        if resolved:
+                                            cart.delivery_info['resolved_address'] = resolved
+                                        # Track the input we geocoded so we can detect future address changes
+                                        cart.delivery_info['last_geocoded_input'] = normalized
+                                        cart.delivery_info['map_link'] = f"https://www.google.com/maps?q={lat},{lon}"
+                                        # Compute distance only if branch already selected
+                                        if cart.branch_name:
+                                            dist_obj = self._geo_util.distance_from_branch(cart.branch_name, lat, lon)
+                                            if dist_obj and dist_obj.get('distance_km') is not None:
+                                                cart.delivery_info['distance_km'] = dist_obj['distance_km']
+                                        # Clear previous fee so it can be recomputed for new address
+                                        cart.delivery_info['delivery_fee'] = None
+                                except Exception as _e:
+                                    print(f"[GEOCODING] Address modify recompute failed: {_e}")
                             # delivery_time inside nested delivery_info
                             if di.get("delivery_time"):
                                 cart.delivery_info['delivery_time'] = di.get("delivery_time")
@@ -2169,7 +2205,35 @@ class OrderAgent(BaseAgent):
                             if err:
                                 cart.expected_field = 'address'
                                 return self._llm_clarify_next_step(err, cart, memory_context, db)
+                            # Update address and clear previous geo artifacts; they will be recomputed
                             cart.delivery_info['address'] = normalized
+                            cart.delivery_info['resolved_address'] = None
+                            cart.delivery_info['map_link'] = None
+                            cart.delivery_info['distance_km'] = None
+                            cart.delivery_info['delivery_fee'] = None
+                            cart.delivery_info['last_geocoded_input'] = None
+                            try:
+                                if not hasattr(self, "_geo_util") or self._geo_util is None:
+                                    self._geo_util = GeoUtil()
+                                cand = self._geo_util.geocode(normalized, limit=1)
+                                if cand:
+                                    lat = float(cand[0]['lat'])
+                                    lon = float(cand[0]['lon'])
+                                    resolved = cand[0].get('display_name')
+                                    if resolved:
+                                        cart.delivery_info['resolved_address'] = resolved
+                                    # Track the input we geocoded so we can detect future address changes
+                                    cart.delivery_info['last_geocoded_input'] = normalized
+                                    cart.delivery_info['map_link'] = f"https://www.google.com/maps?q={lat},{lon}"
+                                    # Compute distance only if branch already selected
+                                    if cart.branch_name:
+                                        dist_obj = self._geo_util.distance_from_branch(cart.branch_name, lat, lon)
+                                        if dist_obj and dist_obj.get('distance_km') is not None:
+                                            cart.delivery_info['distance_km'] = dist_obj['distance_km']
+                                    # Clear previous fee so it can be recomputed for new address
+                                    cart.delivery_info['delivery_fee'] = None
+                            except Exception as _e:
+                                print(f"[GEOCODING] Address modify recompute failed: {_e}")
                         # capture delivery_fee (flat)
                         if 'delivery_fee' in info and info['delivery_fee'] is not None:
                             try:
@@ -2271,10 +2335,13 @@ class OrderAgent(BaseAgent):
             # Post-update invariant: if delivery branch and address are both present, ensure distance is computed
             try:
                 if cart.fulfillment_type == 'delivery':
+                    print(f"[GEOCODING] Post-update invariant: {cart.delivery_info}")
                     branch_ok = bool(cart.branch_name)
                     addr_text = (cart.delivery_info or {}).get('address')
+                    last_geo = (cart.delivery_info or {}).get('last_geocoded_input')
                     dist_present = (cart.delivery_info or {}).get('distance_km') is not None
-                    if branch_ok and addr_text and not dist_present:
+                    # Re-geocode if distance missing OR the address changed since we last geocoded
+                    if branch_ok and addr_text and (not dist_present or (last_geo is None or str(addr_text).strip() != str(last_geo).strip())):
                         print(f"[GEOCODING] Computing distance (post-updates) for branch '{cart.branch_name}' and address '{addr_text}'")
                         if not hasattr(self, "_geo_util") or self._geo_util is None:
                             print("[GEOCODING] Lazy-initializing GeoUtil for post-update computation")
@@ -2287,6 +2354,8 @@ class OrderAgent(BaseAgent):
                             if resolved:
                                 cart.delivery_info['resolved_address'] = resolved
                                 print(f"[GEOCODING] Resolved address: {resolved}")
+                            # Update last geocoded input as ground truth
+                            cart.delivery_info['last_geocoded_input'] = str(addr_text).strip()
                             dist_obj = self._geo_util.distance_from_branch(cart.branch_name, lat, lon)
                             if dist_obj and dist_obj.get('distance_km') is not None:
                                 cart.delivery_info['distance_km'] = dist_obj['distance_km']
@@ -2365,7 +2434,14 @@ class OrderAgent(BaseAgent):
                     )
                 # If details are complete, always show preview receipt immediately
                 # UNLESS the LLM specifically returned modify_cart (which should ask what to modify)
-                if not self._get_missing_details(cart) and (order_action.get("response_type") or "").lower() != "modify_cart":
+                # AND UNLESS the user explicitly asked to modify in this turn
+                # AND UNLESS LLM indicates we are still collecting details
+                if (
+                    not self._get_missing_details(cart)
+                    and (order_action.get("response_type") or "").lower() != "modify_cart"
+                    and not self._is_modify_request(query)
+                    and not order_action.get("cart_state", {}).get("awaiting_details", False)
+                ):
                     print("[CONFIRMATION] Details complete and awaiting confirmation - showing preview receipt")
                     # Ensure delivery_fee is set if distance_km is present before building preview
                     try:
