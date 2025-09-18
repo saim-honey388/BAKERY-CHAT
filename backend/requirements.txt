@@ -9,3 +9,7 @@ sentence-transformers==5.1.0
 numpy==2.2.6
 pydantic==2.11.7
 sqlalchemy==2.0.31
+openai==1.51.0
+python-multipart==0.0.12
+faster-whisper==1.1.0
+ffmpeg-python==0.2.0

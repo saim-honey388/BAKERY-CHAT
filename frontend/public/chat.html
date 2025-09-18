@@ -102,6 +102,35 @@
             background-color: #ccc;
             cursor: not-allowed;
         }
+        /* Mic button styles */
+        #micButton {
+            background-color: #6d4c41;
+            margin-right: 10px;
+            display: flex;
+            align-items: center;
+            gap: 8px;
+        }
+        #micButton.recording {
+            background-color: #c62828;
+            animation: pulse 1.2s infinite;
+        }
+        @keyframes pulse {
+            0% { box-shadow: 0 0 0 0 rgba(198,40,40, 0.7); }
+            70% { box-shadow: 0 0 0 10px rgba(198,40,40, 0); }
+            100% { box-shadow: 0 0 0 0 rgba(198,40,40, 0); }
+        }
+        #micIcon {
+            width: 16px;
+            height: 16px;
+            display: inline-block;
+            background: currentColor;
+            -webkit-mask: url('data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="black" d="M12 14a3 3 0 0 0 3-3V6a3 3 0 0 0-6 0v5a3 3 0 0 0 3 3m5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-3.08A7 7 0 0 0 19 11z"/></svg>') center / contain no-repeat;
+                    mask: url('data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="black" d="M12 14a3 3 0 0 0 3-3V6a3 3 0 0 0-6 0v5a3 3 0 0 0 3 3m5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-3.08A7 7 0 0 0 19 11z"/></svg>') center / contain no-repeat;
+        }
+        #micStatus {
+            font-size: 12px;
+            opacity: 0.9;
+        }
     </style>
 </head>
 <body>
@@ -121,6 +150,10 @@
                 <button id="useLocationBtn" title="Use current location" disabled>Use current location</button>
             </div>
             <input type="text" id="messageInput" placeholder="Ask about our hours, menu, locations, or services..." />
+            <button id="micButton" title="Hold to speak" disabled>
+                <span id="micIcon"></span>
+                <span id="micStatus">Speak</span>
+            </button>
             <button id="sendButton">Send</button>
         </div>
     </div>
@@ -137,6 +170,8 @@
         const messageInput = document.getElementById('messageInput');
         const sendButton = document.getElementById('sendButton');
         const useLocationBtn = document.getElementById('useLocationBtn');
+        const micButton = document.getElementById('micButton');
+        const micStatus = document.getElementById('micStatus');
         
         // Create a new session
         async function createSession() {
@@ -175,6 +210,7 @@
             // Disable input while sending
             messageInput.disabled = true;
             sendButton.disabled = true;
+            micButton.disabled = true;
             
             // Add user message to UI
             console.log('Adding user message to UI');
@@ -208,6 +244,8 @@
                 // Re-enable input
                 messageInput.disabled = false;
                 sendButton.disabled = false;
+                // Only enable mic if supported (handled later)
+                if (window._sttSupported) micButton.disabled = false;
                 messageInput.focus();
             }
         }
@@ -333,9 +371,201 @@
             }, { enableHighAccuracy: true, timeout: 20000, maximumAge: 0 });
         }
         
+        // ---- Speech to Text (Server-side Whisper API) ----
+        let mediaRecorder = null;
+        let audioChunks = [];
+        let isRecording = false;
+        let recordingInterval = null;
+        let recordingStartTs = null;
+        window._sttSupported = false;
+
+        function formatElapsed(ms) {
+            const totalSec = Math.floor(ms / 1000);
+            const mm = String(Math.floor(totalSec / 60)).padStart(2, '0');
+            const ss = String(totalSec % 60).padStart(2, '0');
+            return `${mm}:${ss}`;
+        }
+
+        async function checkMicPermission() {
+            // Ensure secure context or localhost
+            try {
+                const host = (location && location.hostname) || '';
+                const secureAllowedHost = host === 'localhost' || host === '127.0.0.1';
+                if (!window.isSecureContext && !secureAllowedHost) {
+                    micButton.disabled = true;
+                    micButton.title = 'Microphone blocked: use HTTPS or http://localhost';
+                    return { state: 'insecure' };
+                }
+            } catch(_) {}
+
+            if (navigator.permissions && navigator.permissions.query) {
+                try {
+                    const status = await navigator.permissions.query({ name: 'microphone' });
+                    // Keep UI in sync on permission change
+                    status.onchange = () => {
+                        if (status.state === 'denied') {
+                            micButton.disabled = true;
+                            micButton.title = 'Microphone permission denied in browser settings';
+                        } else if (status.state === 'granted') {
+                            micButton.disabled = false;
+                            micButton.title = 'Click to speak (server-side STT)';
+                        } else {
+                            micButton.disabled = false;
+                            micButton.title = 'Click to speak (permission will be requested)';
+                        }
+                    };
+                    return { state: status.state };
+                } catch (e) {
+                    // Fall through to getUserMedia-based probing
+                }
+            }
+            // Unknown permission API: return prompt to attempt on click
+            return { state: 'prompt' };
+        }
+
+        function initSTT() {
+            // Check if MediaRecorder is supported
+            if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.MediaRecorder) {
+                console.warn('Audio recording not supported in this browser.');
+                window._sttSupported = false;
+                micButton.disabled = true;
+                micButton.title = 'Audio recording not supported in this browser';
+                return;
+            }
+            window._sttSupported = true;
+
+            // Initialize permission-driven UI
+            checkMicPermission().then(({ state }) => {
+                if (state === 'granted') {
+                    micButton.disabled = false;
+                    micButton.title = 'Click to speak (server-side STT)';
+                } else if (state === 'denied') {
+                    micButton.disabled = true;
+                    micButton.title = 'Microphone permission denied in browser settings';
+                } else if (state === 'insecure') {
+                    // Already handled
+                } else {
+                    micButton.disabled = false;
+                    micButton.title = 'Click to speak (permission will be requested)';
+                }
+            }).catch(() => {
+                micButton.disabled = false;
+                micButton.title = 'Click to speak (permission will be requested)';
+            });
+        }
+
+        async function toggleMic() {
+            if (!window._sttSupported) return;
+            
+            try {
+                if (!isRecording) {
+                    // One more check before starting
+                    const perm = await checkMicPermission();
+                    if (perm.state === 'denied') {
+                        alert('Microphone permission is denied. Please enable it in your browser settings and try again.');
+                        return;
+                    }
+                    await startRecording();
+                } else {
+                    await stopRecording();
+                }
+            } catch (e) {
+                console.error('Failed to toggle recording:', e);
+                const msg = e && e.name === 'NotAllowedError'
+                    ? 'Microphone access was blocked. Please allow access and try again.'
+                    : 'Sorry, I could not access your microphone. Please check permissions.';
+                addMessageToUI('assistant', msg);
+            }
+        }
+
+        async function startRecording() {
+            try {
+                const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+                mediaRecorder = new MediaRecorder(stream);
+                audioChunks = [];
+
+                mediaRecorder.ondataavailable = (event) => {
+                    audioChunks.push(event.data);
+                };
+
+                mediaRecorder.onstop = async () => {
+                    const audioBlob = new Blob(audioChunks, { type: 'audio/webm' });
+                    await sendAudioToServer(audioBlob);
+                    
+                    // Stop all tracks to release microphone
+                    stream.getTracks().forEach(track => track.stop());
+                };
+
+                mediaRecorder.start();
+                isRecording = true;
+                recordingStartTs = Date.now();
+                if (recordingInterval) clearInterval(recordingInterval);
+                recordingInterval = setInterval(() => {
+                    const elapsed = Date.now() - recordingStartTs;
+                    micStatus.textContent = `Listening ${formatElapsed(elapsed)}`;
+                }, 200);
+
+                micButton.classList.add('recording');
+                messageInput.placeholder = 'Listening...';
+                
+            } catch (error) {
+                console.error('Error starting recording:', error);
+                throw error;
+            }
+        }
+
+        async function stopRecording() {
+            if (mediaRecorder && isRecording) {
+                mediaRecorder.stop();
+                isRecording = false;
+                micButton.classList.remove('recording');
+                if (recordingInterval) {
+                    clearInterval(recordingInterval);
+                    recordingInterval = null;
+                }
+                micStatus.textContent = 'Processing...';
+                messageInput.placeholder = 'Processing your speech...';
+            }
+        }
+
+        async function sendAudioToServer(audioBlob) {
+            try {
+                const formData = new FormData();
+                formData.append('audio_file', audioBlob, 'recording.webm');
+
+                const response = await fetch(`${API_BASE_URL}/stt`, {
+                    method: 'POST',
+                    body: formData
+                });
+
+                if (!response.ok) {
+                    throw new Error(`STT failed: ${response.status}`);
+                }
+
+                const data = await response.json();
+                const transcribedText = data.text;
+                
+                if (transcribedText && transcribedText.trim()) {
+                    messageInput.value = transcribedText;
+                    // Auto-send the transcribed text
+                    sendMessage();
+                } else {
+                    addMessageToUI('assistant', 'I couldn\'t understand what you said. Please try speaking again.');
+                }
+                
+            } catch (error) {
+                console.error('STT server error:', error);
+                addMessageToUI('assistant', 'Sorry, I couldn\'t process your speech. Please try typing instead.');
+            } finally {
+                micStatus.textContent = 'Speak';
+                messageInput.placeholder = 'Ask about our hours, menu, locations, or services...';
+            }
+        }
+        
         // Event listeners
         sendButton.addEventListener('click', sendMessage);
         useLocationBtn.addEventListener('click', handleUseLocation);
+        micButton.addEventListener('click', toggleMic);
         
         messageInput.addEventListener('keypress', (e) => {
             if (e.key === 'Enter') {
@@ -360,6 +590,7 @@
         // Initially disable inputs
         messageInput.disabled = true;
         sendButton.disabled = true;
+        micButton.disabled = true;
         
         createSession().then(() => {
             console.log('Session created, enabling inputs...');
@@ -371,11 +602,15 @@
             if (navigator.geolocation && (window.isSecureContext || host === 'localhost' || host === '127.0.0.1')) {
                 useLocationBtn.disabled = false;
             }
+            // Initialize STT after session to avoid permission prompts too early
+            initSTT();
         }).catch((error) => {
             console.error('Failed to create session:', error);
             // Enable inputs anyway so user can try
             messageInput.disabled = false;
             sendButton.disabled = false;
+            // STT init regardless
+            initSTT();
         });
     </script>
 </body>

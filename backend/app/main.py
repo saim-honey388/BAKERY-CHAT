@@ -3,7 +3,7 @@
 Main FastAPI application for the bakery chatbot.
 """
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
@@ -11,6 +11,8 @@ from typing import List, Dict, Any, Optional
 from fastapi.staticfiles import StaticFiles
 import uuid
 import os
+import openai
+import tempfile
 
 from .config import Config
 from .preprocess import Preprocessor
@@ -23,6 +25,12 @@ from .generate import GenerationClient
 from .postprocess import Postprocessor
 from .controller import Controller, AGENT_MAP
 from .geo_util import GeoUtil
+
+# Local STT (faster-whisper)
+try:
+    from faster_whisper import WhisperModel  # type: ignore
+except Exception:
+    WhisperModel = None  # type: ignore
 
 # Initialize FastAPI app
 app = FastAPI(
@@ -51,6 +59,20 @@ gen_client = GenerationClient()
 postprocessor = Postprocessor()
 controller = Controller()
 geo_util = GeoUtil(contact_email=os.getenv("CONTACT_EMAIL", "support@example.com"))
+
+# Initialize local Whisper model if configured
+local_whisper_model = None
+if Config.USE_LOCAL_STT and WhisperModel is not None:
+    try:
+        local_whisper_model = WhisperModel(
+            model_size_or_path=Config.WHISPER_LOCAL_MODEL,
+            device=Config.WHISPER_DEVICE,
+            compute_type=Config.WHISPER_COMPUTE_TYPE,
+        )
+        print(f"[STT] Loaded local faster-whisper model: {Config.WHISPER_LOCAL_MODEL} on {Config.WHISPER_DEVICE} ({Config.WHISPER_COMPUTE_TYPE})")
+    except Exception as e:
+        print(f"[STT] Failed to load local faster-whisper model: {e}. Will fall back to OpenAI if available.")
+        local_whisper_model = None
 
 class QueryRequest(BaseModel):
     """Request model for chat queries."""
@@ -96,6 +118,10 @@ class GeoDistanceResponse(BaseModel):
     branch_coords: Dict[str, Any] | None
     distance_km: float | None
 
+class STTResponse(BaseModel):
+    text: str
+    confidence: float | None = None
+
 @app.get("/")
 async def root():
     """Root endpoint."""
@@ -131,6 +157,73 @@ async def geo_distance(req: GeoDistanceRequest):
         return GeoDistanceResponse(branch_coords=res.get('branch_coords'), distance_km=res.get('distance_km'))
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"geo_distance failed: {e}")
+
+@app.post("/stt", response_model=STTResponse)
+async def speech_to_text(audio_file: UploadFile = File(...)):
+    """
+    Convert speech to text using local faster-whisper if configured, otherwise OpenAI Whisper API.
+    """
+    try:
+        # Validate file type (basic check)
+        if not audio_file.content_type or not audio_file.content_type.startswith('audio/'):
+            raise HTTPException(status_code=400, detail="File must be an audio file")
+
+        # Save uploaded file temporarily
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".webm") as temp_file:
+            content = await audio_file.read()
+            temp_file.write(content)
+            temp_file_path = temp_file.name
+
+        try:
+            # Prefer local faster-whisper if available
+            if Config.USE_LOCAL_STT and local_whisper_model is not None:
+                try:
+                    # Determine language: auto or explicit
+                    lang = None if Config.WHISPER_LANGUAGE in ("auto", "", None) else Config.WHISPER_LANGUAGE
+                    segments, info = local_whisper_model.transcribe(
+                        temp_file_path,
+                        language=lang,
+                        vad_filter=Config.WHISPER_VAD,
+                        beam_size=Config.WHISPER_BEAM_SIZE,
+                        initial_prompt=(Config.WHISPER_INITIAL_PROMPT or None),
+                    )
+                    text_parts = []
+                    for seg in segments:
+                        text_parts.append(seg.text)
+                    text = " ".join(text_parts).strip()
+                    return STTResponse(text=text, confidence=None)
+                except Exception as le:
+                    print(f"[STT] Local faster-whisper failed: {le}. Falling back to OpenAI if available.")
+                    # fall through to OpenAI
+
+            # Fallback: OpenAI Whisper API
+            openai_api_key = os.getenv("OPENAI_API_KEY")
+            if not openai_api_key:
+                raise HTTPException(status_code=500, detail="No local STT available and OPENAI_API_KEY not configured")
+
+            client = openai.OpenAI(api_key=openai_api_key)
+            with open(temp_file_path, "rb") as audio_file_obj:
+                transcript = client.audio.transcriptions.create(
+                    model="whisper-1",
+                    file=audio_file_obj,
+                    language="en",
+                    response_format="verbose_json"
+                )
+            text = transcript.text
+            confidence = getattr(transcript, 'confidence', None)
+            return STTResponse(text=text, confidence=confidence)
+
+        finally:
+            # Clean up temporary file
+            try:
+                os.unlink(temp_file_path)
+            except Exception:
+                pass
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Speech-to-text failed: {str(e)}")
 
 @app.post("/session", response_model=SessionCreateResponse)
 async def create_session(request: SessionCreateRequest):
