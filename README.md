@@ -108,7 +108,7 @@ MIT License
 
 ## 👤 Author
 
-**[saim-honey388](https://github.com/saim-honey388)**
+**[Saim Khalid](https://github.com/SaimKhalid388)**
 
 ---
 
